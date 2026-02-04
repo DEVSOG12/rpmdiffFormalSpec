@@ -1,0 +1,15 @@
+CC = gcc
+CFLAGS = -Wall -O2
+
+all: hello
+
+hello: hello.c
+	$(CC) $(CFLAGS) -o hello hello.c
+
+install: hello
+	install -D -m 755 hello $(DESTDIR)/usr/bin/hello
+
+clean:
+	rm -f hello
+
+.PHONY: all install clean

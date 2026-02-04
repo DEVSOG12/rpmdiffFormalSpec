@@ -1,0 +1,11 @@
+# Dafny project configuration
+includes = [
+  "src/**/*.dfy"
+]
+
+excludes = [
+  "src/proofs/*.dfy"
+]
+
+[options]
+warn-shadowing = true
