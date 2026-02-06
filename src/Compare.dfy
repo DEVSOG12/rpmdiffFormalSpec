@@ -422,26 +422,6 @@ module Compare {
     assert FileInfoEqualWithIgnores(f1, f2, ignore);
   }
 
-  /**
-   * SOUNDNESS THEOREM
-   * If Compare produces no differences, packages are equivalent.
-   * 
-   * Depends on FilesSoundnessAxiom for the files component.
-   */
-  lemma CompareSoundness(p1: Pkg, p2: Pkg, config: DiffConfig)
-    requires IsEquivalent(ComparePackages(p1, p2, config))
-    ensures PkgEquiv(p1, p2, config)
-  {
-    var result := ComparePackages(p1, p2, config);
-    assert result.tagDiffs == [];
-    assert result.depDiffs == [];
-    assert result.fileDiffs == [];
-    
-    TagComparisonSound(p1.tags, p2.tags);
-    PRCOComparisonSound(p1, p2);
-    FilesSoundnessAxiom(p1.files, p2.files, config);
-  }
-
   lemma PRCOComparisonSound(p1: Pkg, p2: Pkg)
     requires ComparePRCO(p1, p2) == []
     ensures PRCOEquiv(p1, p2)
@@ -457,24 +437,223 @@ module Compare {
     DepSetComparisonSound("SUPPLEMENTS", p1.prco.supps_, p2.prco.supps_);
   }
 
-  /** TODO: Files soundness requires induction over paths so left as axiom */
-  lemma {:axiom} FilesSoundnessAxiom(files1: FileMap, files2: FileMap, config: DiffConfig)
+  /// FILES Soundness Proof (Using Induction)
+
+  /**
+   * Main Files Soundness Theorem
+   * 
+   * If CompareFiles returns [], then FilesEquiv holds.
+   * 
+   * Proof strategy:
+   * 1. CompareFiles delegates to CompareFilesHelper on allPaths
+   * 2. We prove CompareFilesHelperSound by induction on |paths|
+   * 3. The key point: if the concatenation is [], each part must be []
+   */
+  lemma FilesSoundness(files1: FileMap, files2: FileMap, config: DiffConfig)
     requires CompareFiles(files1, files2, config) == []
     ensures FilesEquiv(files1, files2, config)
+  {
+    var allPaths := files1.Keys + files2.Keys;
+    
+    // The helper returns [] for allPaths
+    assert CompareFilesHelper(allPaths, files1, files2, config) == [];
+    
+    // Use the inductive lemma
+    CompareFilesHelperSound(allPaths, files1, files2, config);
+    
+    // Now we know: for each non-excluded path in allPaths,
+    // if it's in both maps, FileEquiv holds
+    // thn we need to show FilesEquiv
+    
+    var included1 := IncludedPaths(files1, config);
+    var included2 := IncludedPaths(files2, config);
+    
+    // Prove included1 == included2
+    IncludedPathsEqualFromNoDiff(allPaths, files1, files2, config);
+    assert included1 == included2;
+    
+    // Prove forall p in included1: FileEquiv
+    // We know from CompareFilesHelperSound that for each non-excluded path,
+    // (p in files1 <==> p in files2) and if both, FileEquiv holds
+    forall p | p in included1
+      ensures FileEquiv(files1[p], files2[p], config.ignoreAttrs)
+    {
+      assert p in files1.Keys && !IsExcluded(p, config);
+      assert p in allPaths;
+      // From CompareFilesHelperSound ensures clause:
+      // p in allPaths && !IsExcluded(p, config) ==> (p in files1 <==> p in files2) && (both ==> FileEquiv)
+      assert p in files2.Keys;  // From included1 == included2
+      // The forall from CompareFilesHelperSound directly gives us FileEquiv
+    }
+  }
+
+  /**
+   * Inductive helper: CompareFilesHelper returning [] means each path is handled correctly.
+   */
+  lemma CompareFilesHelperSound(paths: set<FilePath>, files1: FileMap, files2: FileMap, config: DiffConfig)
+    requires CompareFilesHelper(paths, files1, files2, config) == []
+    ensures forall p :: p in paths && !IsExcluded(p, config) ==>
+              (((p in files1.Keys) <==> (p in files2.Keys)) &&
+               (p in files1.Keys && p in files2.Keys ==> 
+                 FileEquiv(files1[p], files2[p], config.ignoreAttrs)))
+    decreases |paths|
+  {
+    if paths == {} {
+      // Base case: vacuously true
+    } else {
+      // Inductive case
+      var p := PickPath(paths);
+      var rest := paths - {p};
+      var diff := CompareOnePath(p, files1, files2, config);
+      
+      // Since CompareFilesHelper returns [], and it's diff and a recursive call,
+      // both diff and the recursive call must be []
+      assert diff + CompareFilesHelper(rest, files1, files2, config) == [];
+      SeqConcatEmptyImpliesBothEmpty(diff, CompareFilesHelper(rest, files1, files2, config));
+      assert diff == [];
+      assert CompareFilesHelper(rest, files1, files2, config) == [];
+      
+      // Apply IH to rest
+      CompareFilesHelperSound(rest, files1, files2, config);
+      
+      // Handle the picked path p
+      CompareOnePathSound(p, files1, files2, config);
+    }
+  }
+
+  /**
+   * If a ++ b == [], then a == [] and b == [].
+   */
+  lemma SeqConcatEmptyImpliesBothEmpty<T>(a: seq<T>, b: seq<T>)
+    requires a + b == []
+    ensures a == [] && b == []
+  {
+    assert |a + b| == |a| + |b|;
+    assert |a + b| == 0;
+    assert |a| + |b| == 0;
+    assert |a| >= 0 && |b| >= 0;
+    assert |a| == 0 && |b| == 0;
+  }
+
+  /**
+   * CompareOnePath returning [] implies the path is properly handled.
+   */
+  lemma CompareOnePathSound(p: FilePath, files1: FileMap, files2: FileMap, config: DiffConfig)
+    requires CompareOnePath(p, files1, files2, config) == []
+    ensures IsExcluded(p, config) ||
+            (((p in files1.Keys) <==> (p in files2.Keys)) &&
+             (p in files1.Keys && p in files2.Keys ==> 
+               FileEquiv(files1[p], files2[p], config.ignoreAttrs)))
+  {
+    if IsExcluded(p, config) {
+      // Trivially satisfied
+    } else {
+      // CompareOnePath checks: excluded, removed, added, or changed
+      // Since result is [] and not excluded:
+      // - Can't be removed (would return [FileRemoved])
+      // - Can't be added (would return [FileAdded])
+      // - Must be: both have it and CompareFile returns []
+      
+      if p in files1 && p !in files2 {
+        // Would return [FileRemoved(p)], not []
+        assert false;
+      } else if p !in files1 && p in files2 {
+        // Would return [FileAdded(p)], not []
+        assert false;
+      } else if p in files1 && p in files2 {
+        // CompareFile returned []
+        CompareFileSoundHelper(p, files1[p], files2[p], config);
+      } else {
+        // Neither has it, satisfies (p in files1 <==> p in files2) trivially
+      }
+    }
+  }
+
+  /**
+   * CompareOnePath returning [] for a shared, non-excluded path implies FileEquiv.
+   */
+  lemma CompareOnePathSoundFile(p: FilePath, files1: FileMap, files2: FileMap, config: DiffConfig)
+    requires p in files1.Keys && p in files2.Keys
+    requires !IsExcluded(p, config)
+    requires CompareOnePath(p, files1, files2, config) == []
+    ensures FileEquiv(files1[p], files2[p], config.ignoreAttrs)
+  {
+    // Since p is in both and not excluded, CompareOnePath calls CompareFile
+    assert CompareFile(p, files1[p], files2[p], config) == [];
+    CompareFileSoundHelper(p, files1[p], files2[p], config);
+  }
+
+  /**
+   * CompareFile returning [] implies FileEquiv.
+   */
+  lemma CompareFileSoundHelper(path: FilePath, f1: FileInfo, f2: FileInfo, config: DiffConfig)
+    requires CompareFile(path, f1, f2, config) == []
+    ensures FileEquiv(f1, f2, config.ignoreAttrs)
+  {
+    var mask := BuildDiffMask(f1, f2, config.ignoreAttrs);
+    // CompareFile returns [] only if !HasDifference(mask)
+    assert !HasDifference(mask);
+    FileMaskSound(f1, f2, config.ignoreAttrs);
+  }
+
+  /**
+   * If CompareFilesHelper returns [] on allPaths, IncludedPaths are equal.
+   */
+  lemma IncludedPathsEqualFromNoDiff(allPaths: set<FilePath>, files1: FileMap, files2: FileMap, config: DiffConfig)
+    requires allPaths == files1.Keys + files2.Keys
+    requires CompareFilesHelper(allPaths, files1, files2, config) == []
+    ensures IncludedPaths(files1, config) == IncludedPaths(files2, config)
+  {
+    CompareFilesHelperSound(allPaths, files1, files2, config);
+    
+    var included1 := IncludedPaths(files1, config);
+    var included2 := IncludedPaths(files2, config);
+    
+    // Show included1 <= included2
+    forall p | p in included1
+      ensures p in included2
+    {
+      assert p in files1.Keys && !IsExcluded(p, config);
+      assert p in allPaths;
+      // From CompareFilesHelperSound: p in files1 <==> p in files2
+      assert p in files2.Keys;
+      assert !IsExcluded(p, config);
+    }
+    
+    // Show included2 <= included1
+    forall p | p in included2
+      ensures p in included1
+    {
+      assert p in files2.Keys && !IsExcluded(p, config);
+      assert p in allPaths;
+      // From CompareFilesHelperSound: p in files1 <==> p in files2
+      assert p in files1.Keys;
+      assert !IsExcluded(p, config);
+    }
+  }
+
+  /**
+   * SOUNDNESS THEOREM
+   * If Compare produces no differences, packages are equivalent.
+   * 
+   */
+  lemma CompareSoundness(p1: Pkg, p2: Pkg, config: DiffConfig)
+    requires IsEquivalent(ComparePackages(p1, p2, config))
+    ensures PkgEquiv(p1, p2, config)
+  {
+    var result := ComparePackages(p1, p2, config);
+    assert result.tagDiffs == [];
+    assert result.depDiffs == [];
+    assert result.fileDiffs == [];
+    
+    TagComparisonSound(p1.tags, p2.tags);
+    PRCOComparisonSound(p1, p2);
+    FilesSoundness(p1.files, p2.files, config);  // <-- Now is proved!
+  }
 
   /**
    * COMPLETENESS THEOREM
-   * If packages are equivalent, Compare produces no differences.
    */
-  lemma CompareCompleteness(p1: Pkg, p2: Pkg, config: DiffConfig)
-    requires PkgEquiv(p1, p2, config)
-    ensures IsEquivalent(ComparePackages(p1, p2, config))
-  {
-    TagComparisonComplete(p1.tags, p2.tags);
-    PRCOComparisonComplete(p1, p2);
-    FilesCompletenessAxiom(p1.files, p2.files, config);
-  }
-
   lemma PRCOComparisonComplete(p1: Pkg, p2: Pkg)
     requires PRCOEquiv(p1, p2)
     ensures ComparePRCO(p1, p2) == []
@@ -502,10 +681,189 @@ module Compare {
     SetToDepDiffsEmptyLemma(added, prcoType, true);
   }
 
-  /** TODO: Files completeness requires induction over paths so left as axiom */
-  lemma {:axiom} FilesCompletenessAxiom(files1: FileMap, files2: FileMap, config: DiffConfig)
+  /// FILES Completeness Proof (By Induction)
+
+  /**
+   * Main Files Completeness Theorem
+   *
+   * If FilesEquiv holds, then CompareFiles returns [].
+   */
+  lemma FilesCompleteness(files1: FileMap, files2: FileMap, config: DiffConfig)
     requires FilesEquiv(files1, files2, config)
     ensures CompareFiles(files1, files2, config) == []
+  {
+    var allPaths := files1.Keys + files2.Keys;
+    var included1 := IncludedPaths(files1, config);
+    var included2 := IncludedPaths(files2, config);
+    
+    // From FilesEquiv, we know included1 == included2
+    assert included1 == included2;
+    
+    // Use the inductive helper
+    CompareFilesHelperComplete(allPaths, files1, files2, config);
+  }
+
+  /**
+   * Inductive helper: If FilesEquiv holds, CompareFilesHelper returns [].
+   */
+  lemma CompareFilesHelperComplete(paths: set<FilePath>, files1: FileMap, files2: FileMap, config: DiffConfig)
+    requires FilesEquiv(files1, files2, config)
+    requires paths <= files1.Keys + files2.Keys
+    ensures CompareFilesHelper(paths, files1, files2, config) == []
+    decreases |paths|
+  {
+    if paths == {} {
+      // Base case: trivially []
+    } else {
+      // Inductive case
+      var p := PickPath(paths);
+      var rest := paths - {p};
+      
+      // Show CompareOnePath returns []
+      CompareOnePathComplete(p, files1, files2, config);
+      assert CompareOnePath(p, files1, files2, config) == [];
+      
+      // Apply IH to rest
+      CompareFilesHelperComplete(rest, files1, files2, config);
+      assert CompareFilesHelper(rest, files1, files2, config) == [];
+      
+      // Therefore the concatenation is []
+      var diff := CompareOnePath(p, files1, files2, config);
+      assert diff + CompareFilesHelper(rest, files1, files2, config) == [];
+    }
+  }
+
+  /**
+   * If FilesEquiv holds, CompareOnePath returns [] for any path.
+   */
+  lemma CompareOnePathComplete(p: FilePath, files1: FileMap, files2: FileMap, config: DiffConfig)
+    requires FilesEquiv(files1, files2, config)
+    requires p in files1.Keys + files2.Keys
+    ensures CompareOnePath(p, files1, files2, config) == []
+  {
+    var included1 := IncludedPaths(files1, config);
+    var included2 := IncludedPaths(files2, config);
+    
+    if IsExcluded(p, config) {
+      // Excluded paths return []
+      assert CompareOnePath(p, files1, files2, config) == [];
+    } else {
+      // p is not excluded
+      // From FilesEquiv: included1 == included2
+      // And p in files1.Keys + files2.Keys
+      
+      if p in files1.Keys && p !in files2.Keys {
+        // p is in files1 but not files2
+        // But p is not excluded, so p in included1
+        assert p in included1;
+        // And included1 == included2, so p in included2
+        assert p in included2;
+        // But p in included2 means p in files2.Keys && !IsExcluded
+        assert p in files2.Keys;  // Contradiction
+        assert false;
+      } else if p !in files1.Keys && p in files2.Keys {
+        // p is in files2 but not files1
+        // But p is not excluded, so p in included2
+        assert p in included2;
+        // And included1 == included2, so p in included1
+        assert p in included1;
+        // But p in included1 means p in files1.Keys && !IsExcluded
+        assert p in files1.Keys;  // Contradiction
+        assert false;
+      } else if p in files1.Keys && p in files2.Keys {
+        // Both have it, check CompareFile
+        assert p in included1;
+        // From FilesEquiv: FileEquiv holds
+        assert FileEquiv(files1[p], files2[p], config.ignoreAttrs);
+        CompareFileComplete(p, files1[p], files2[p], config);
+        assert CompareFile(p, files1[p], files2[p], config) == [];
+        assert CompareOnePath(p, files1, files2, config) == [];
+      } else {
+        // Neither has it, but we required p in files1.Keys + files2.Keys
+        assert false;
+      }
+    }
+  }
+
+  /**
+   * If FileEquiv holds, CompareFile returns [].
+   */
+  lemma CompareFileComplete(path: FilePath, f1: FileInfo, f2: FileInfo, config: DiffConfig)
+    requires FileEquiv(f1, f2, config.ignoreAttrs)
+    ensures CompareFile(path, f1, f2, config) == []
+  {
+    var mask := BuildDiffMask(f1, f2, config.ignoreAttrs);
+    
+    // FileEquiv means all attributes are equal (or ignored)
+    // So mask should have no differences
+    FileMaskComplete(f1, f2, config.ignoreAttrs);
+    assert !HasDifference(mask);
+    assert CompareFile(path, f1, f2, config) == [];
+  }
+
+  /**
+   * If FileEquiv holds, the diff mask has no differences.
+   */
+  lemma FileMaskComplete(f1: FileInfo, f2: FileInfo, ignore: IgnoreSet)
+    requires FileEquiv(f1, f2, ignore)
+    ensures !HasDifference(BuildDiffMask(f1, f2, ignore))
+  {
+    var mask := BuildDiffMask(f1, f2, ignore);
+    
+    // FileEquiv means FileInfoEqualWithIgnores
+    // Which means forall attr in AllAttrs: AttrEqual(attr, f1, f2, ignore)
+    
+    assert AttrEqual(AttrSize, f1, f2, ignore);
+    assert mask[0] == '.';
+    
+    assert AttrEqual(AttrMode, f1, f2, ignore);
+    assert mask[1] == '.';
+    
+    assert AttrEqual(AttrDigest, f1, f2, ignore);
+    assert mask[2] == '.';
+    
+    assert AttrEqual(AttrRdev, f1, f2, ignore);
+    assert mask[3] == '.';
+    
+    assert AttrEqual(AttrNlink, f1, f2, ignore);
+    assert mask[4] == '.';
+    
+    assert AttrEqual(AttrState, f1, f2, ignore);
+    assert mask[5] == '.';
+    
+    assert AttrEqual(AttrVflags, f1, f2, ignore);
+    assert mask[6] == '.';
+    
+    assert AttrEqual(AttrUser, f1, f2, ignore);
+    assert mask[7] == '.';
+    
+    assert AttrEqual(AttrGroup, f1, f2, ignore);
+    assert mask[8] == '.';
+    
+    assert AttrEqual(AttrFflags, f1, f2, ignore);
+    assert mask[9] == '.';
+    
+    assert AttrEqual(AttrMtime, f1, f2, ignore);
+    assert mask[10] == '.';
+    
+    // All positions are '.', so no difference
+    assert forall i :: 0 <= i < |mask| ==> mask[i] == '.';
+    assert !HasDifference(mask);
+  }
+
+  /**
+   * Completeness Theorem
+   * If packages are equivalent, Compare produces no differences.
+   * 
+   */
+  lemma CompareCompleteness(p1: Pkg, p2: Pkg, config: DiffConfig)
+    requires PkgEquiv(p1, p2, config)
+    ensures IsEquivalent(ComparePackages(p1, p2, config))
+  {
+    TagComparisonComplete(p1.tags, p2.tags);
+    PRCOComparisonComplete(p1, p2);
+    FilesCompleteness(p1.files, p2.files, config);  // <-- Now is proved!
+  }
 
   /**
    * CORRECTNESS COROLLARY

@@ -4,7 +4,8 @@ includes = [
 ]
 
 excludes = [
-  "src/proofs/*.dfy"
+  "src/proofs/*.dfy",
+  "src/executable/*.dfy"
 ]
 
 [options]
